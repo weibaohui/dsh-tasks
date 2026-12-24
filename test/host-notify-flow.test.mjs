@@ -105,19 +105,31 @@ const fakeReq = (method, url, body) => ({
   },
 })
 
-const call = async (handler, method, url, body) => {
-  const res = { status: null, body: null }
-  res.writeHead = (status) => { res.status = status }
-  res.end = (payload) => { res.body = payload ? JSON.parse(payload) : null }
-  await handler(fakeReq(method, url, body), res)
-  return { status: res.status, body: res.body }
+const call = async (handler, method, url, body, peer) => {
+  const res = { status: null, headers: {}, body: null, raw: '' }
+  res.writeHead = (status, headers) => { res.status = status; res.headers = headers || {} }
+  res.end = (payload) => {
+    res.raw = payload === undefined || payload === null ? '' : String(payload)
+    res.body = payload ? JSON.parse(payload) : null
+  }
+  await handler(fakeReq(method, url, body), res, peer)
+  return { status: res.status, headers: res.headers, body: res.body, raw: res.raw }
+}
+
+const assertJson = (response, status, label = '') => {
+  assert.equal(response.status, status, label)
+  assert.match(String(response.headers['content-type']), /^application\/json/, `${label}: content-type must be JSON`)
+  assert.ok(response.raw.length > 0, `${label}: response body must not be empty`)
+  assert.ok(response.body && typeof response.body === 'object', `${label}: body must parse as JSON`)
+  return response.body
 }
 
 /** Boot the plugin, wait for the domain, and return { harness, api }. */
-async function boot({ provider = true } = {}) {
+async function boot(options = {}) {
   const harness = createHarness()
   harnesses.push(harness)
-  if (provider) harness.installProvider()
+  if (options.provider !== false) harness.installProvider()
+  if ('connection' in options) harness.ctx.connection = options.connection
   plugin.apply(harness.ctx, {})
   await flush()
   const api = harness.routes[0].handler
@@ -394,6 +406,8 @@ test('every route sits behind the connection trust fence', async () => {
   // 信任栅栏在最前面：任何方法、任何路径都拿 401，且不触碰存储或 agent。
   const getItems = await call(api, 'GET', '/dsh-tasks/api')
   assert.equal(getItems.status, 401, 'unauthenticated listing is refused')
+  assert.match(getItems.headers['content-type'], /^application\/json/, 'rejection carries a JSON content-type')
+  assert.ok(getItems.body.error, 'rejection body is readable, not empty')
   const getNotify = await call(api, 'GET', '/dsh-tasks/api/notify')
   assert.equal(getNotify.status, 401, 'unauthenticated notify config read is refused')
   const putNotify = await call(api, 'PUT', '/dsh-tasks/api/notify', { enabled: true, channels: [] })
@@ -467,4 +481,99 @@ test('a disabled config or uninstalled provider never sends anything', async () 
   assert.equal(second.status, 200)
   await flush()
   assert.equal(harness.sent.length, 0)
+})
+
+// ── DSH host auth contract (issue #10) ────────────────────────────────────
+
+test('webServer route declares auth required and trusts a host-admitted peer without re-checking connection', async () => {
+  const connection = {
+    requestRejection: () => { throw new Error('legacy requestRejection must not run for a host-admitted peer') },
+    admit: () => { throw new Error('admit must not be re-run in the handler') },
+  }
+  const { harness, api } = await boot({ connection })
+  assert.equal(harness.routes[0].auth, 'required', 'new hosts run the full fence before the handler')
+  const peer = { id: 'host-peer', principal: { kind: 'owner' } }
+  const list = await call(api, 'GET', '/dsh-tasks/api', undefined, peer)
+  assertJson(list, 200, 'GET items with host peer')
+  assert.deepEqual(list.body.items, [])
+  const created = await call(api, 'POST', '/dsh-tasks/api', {
+    title: 'host-admitted',
+    prompt: 'run',
+    cron: '0 9 * * *',
+    enabled: true,
+  }, peer)
+  assertJson(created, 201, 'POST item with host peer')
+  assert.equal(created.body.item.title, 'host-admitted')
+  const notify = await call(api, 'GET', '/dsh-tasks/api/notify', undefined, peer)
+  assertJson(notify, 200, 'GET notify with host peer')
+})
+
+test('new host fails closed with 403 JSON when the host did not pass a peer', async () => {
+  const connection = { admit: () => { throw new Error('admit must not be re-run in the handler') } }
+  const { harness, api } = await boot({ connection })
+  const items = await call(api, 'GET', '/dsh-tasks/api')
+  const body = assertJson(items, 403, 'GET items without peer')
+  assert.match(body.error, /no admitted peer/)
+  assertJson(await call(api, 'GET', '/dsh-tasks/api/notify'), 403, 'GET notify without peer')
+  assertJson(await call(api, 'POST', '/dsh-tasks/api/run', { id: 'item-1' }), 403, 'POST run without peer')
+  assert.equal(harness.created.length, 0, 'no session was spawned')
+  assert.equal(harness.sent.length, 0, 'no notification was pushed')
+})
+
+test('legacy requestRejection rejections keep their status with readable JSON bodies', async () => {
+  for (const status of [401, 403, 503]) {
+    const { api } = await boot({ connection: { requestRejection: () => status } })
+    const response = await call(api, 'GET', '/dsh-tasks/api')
+    const body = assertJson(response, status, `legacy ${status}`)
+    assert.match(body.error, /dsh-tasks trust fence/)
+  }
+  for (const value of [undefined, null]) {
+    const { api } = await boot({ connection: { requestRejection: () => value } })
+    const response = await call(api, 'GET', '/dsh-tasks/api')
+    assertJson(response, 200, `legacy allow (${String(value)})`)
+    assert.deepEqual(response.body.items, [])
+  }
+})
+
+test('legacy requestRejection and connection failures fail closed with 403 JSON', async () => {
+  const throwing = await boot({
+    connection: { requestRejection: () => { throw new Error('legacy gate exploded') } },
+  })
+  const body = assertJson(await call(throwing.api, 'GET', '/dsh-tasks/api'), 403, 'throwing requestRejection')
+  assert.match(body.error, /dsh-tasks trust fence/)
+
+  const getter = await boot()
+  Object.defineProperty(getter.harness.ctx, 'connection', {
+    configurable: true,
+    get() { throw new Error('connection getter exploded') },
+  })
+  assertJson(await call(getter.api, 'GET', '/dsh-tasks/api'), 403, 'throwing connection getter')
+})
+
+test('missing connection or absent fence API allows requests', async () => {
+  const connections = [undefined, null, {}, { requestRejection: 'not-a-function', admit: 42 }]
+  for (const connection of connections) {
+    const { harness, api } = await boot({ connection })
+    assert.equal(harness.routes[0].auth, 'required')
+    const response = await call(api, 'GET', '/dsh-tasks/api')
+    assertJson(response, 200, `connection=${String(connection)}`)
+    assert.deepEqual(response.body.items, [])
+  }
+})
+
+test('settings API endpoints return readable JSON, never empty bodies', async () => {
+  const peer = { id: 'host-peer', principal: { kind: 'owner' } }
+  const { api } = await boot({ connection: { admit: () => { throw new Error('admit must not run') } } })
+  const endpoints = [
+    ['GET', '/dsh-tasks/api'],
+    ['GET', '/dsh-tasks/api/notify'],
+    ['GET', '/dsh-tasks/api/models'],
+    ['GET', '/dsh-tasks/api/workspaces'],
+    ['GET', '/dsh-tasks/api/next?cron=0%209%20*%20*%20*'],
+  ]
+  for (const [method, url] of endpoints) {
+    assertJson(await call(api, method, url, undefined, peer), 200, `${method} ${url}`)
+  }
+  assertJson(await call(api, 'GET', '/dsh-tasks/api/next?cron=not-a-cron', undefined, peer), 400, 'bad cron')
+  assertJson(await call(api, 'GET', '/dsh-tasks/api/does-not-exist', undefined, peer), 404, 'unknown route')
 })
