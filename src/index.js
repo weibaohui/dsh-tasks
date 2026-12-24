@@ -398,6 +398,77 @@ function buildRecord(input) {
   }
 }
 
+// ── DSH trust fence (issue #10) ─────────────────────────────────────────────
+
+const TRUST_FENCE_ERROR = 'request rejected by dsh-tasks trust fence'
+
+/**
+ * Normalize a legacy `requestRejection` return value into an HTTP status.
+ * `undefined`/`null` mean the request is allowed; anything other than a
+ * 4xx/5xx integer fails closed with 403.
+ * @param {unknown} value - Status returned by the host admission API.
+ * @returns {number|undefined} 4xx/5xx status, or undefined to allow.
+ */
+function rejectionStatus(value) {
+  if (value === undefined || value === null) return undefined
+  if (typeof value === 'number' && Number.isInteger(value) && value >= 400 && value <= 599) return value
+  return 403
+}
+
+/**
+ * Readable JSON error message for a rejected request.
+ * @param {number} status - HTTP rejection status.
+ * @returns {string} Human-readable explanation.
+ */
+function rejectionError(status) {
+  if (status === 401) return `unauthorized: ${TRUST_FENCE_ERROR}`
+  if (status === 503) return `authentication unavailable: ${TRUST_FENCE_ERROR}`
+  return `forbidden: ${TRUST_FENCE_ERROR}`
+}
+
+/**
+ * Resolve the trust-fence rejection for one API request.
+ *
+ * New hosts (where `connection.requestRejection` was removed, e.g. DSH
+ * 0.2.3-alpha.4+ / 0.3.0-rc.4/rc.5) admit the request before the handler via
+ * `webServer.register({ auth: 'required' })` and pass the admitted Peer as the
+ * trailing handler argument. A present Peer is the host's authoritative
+ * decision: never re-run `requestRejection` or `admit` (a reconstructed
+ * request would 403 valid POSTs carrying Origin).
+ *
+ * Without a Peer, legacy hosts still expose `connection.requestRejection(req)`
+ * — use it and turn its status into a JSON rejection. Hosts exposing only
+ * `admit()` already ran the host fence, so a missing Peer fails closed. A
+ * missing `connection` service or one with neither API allows (older hosts
+ * predating the fence). Any exception fails closed with 403.
+ * @param {object} ctx - Plugin context.
+ * @param {object} req - Incoming HTTP request.
+ * @param {object} [peer] - Peer passed by webServer after host admission.
+ * @returns {{ status: number, error: string } | undefined} Rejection, or undefined to proceed.
+ */
+function resolveRequestRejection(ctx, req, peer) {
+  if (peer !== undefined && peer !== null) return undefined
+  let connection
+  try {
+    connection = ctx && ctx.connection
+  } catch {
+    return { status: 403, error: rejectionError(403) }
+  }
+  if (connection === undefined || connection === null) return undefined
+  try {
+    if (typeof connection.requestRejection === 'function') {
+      const status = rejectionStatus(connection.requestRejection(req))
+      return status === undefined ? undefined : { status, error: rejectionError(status) }
+    }
+    if (typeof connection.admit === 'function') {
+      return { status: 403, error: 'forbidden: no admitted peer' }
+    }
+    return undefined
+  } catch {
+    return { status: 403, error: rejectionError(403) }
+  }
+}
+
 module.exports = {
   name: 'dsh-tasks',
   inject: ['storageDomain', 'agents', 'agentDefaultModel', 'webServer', 'workspaceRegistry', 'sessionTitle', 'connection'],
@@ -431,6 +502,8 @@ module.exports = {
     notifyServiceCandidates,
     MAX_RESULT_CHARS,
     MAX_RUNS,
+    rejectionStatus,
+    resolveRequestRejection,
   },
 
   /**
@@ -874,17 +947,20 @@ module.exports = {
     ctx.effect(() => ctx.webServer.register({
       kind: 'prefix',
       path: '/dsh-tasks/api',
-      handler: async (req, res) => {
+      // 新宿主（0.2.3-alpha.4+ / 0.3.0-rc.4/rc.5）已移除
+      // connection.requestRejection：由 webServer 按 auth 声明在 handler 前完成
+      // Host/Origin + 凭据准入，并把准入的 Peer 作为末尾参数传入。显式声明
+      // required 并信任 peer，不在 handler 里重建请求事实二次裁定。
+      // 旧宿主没有 auth/peer，由 resolveRequestRejection 的 requestRejection
+      // 分支兜底；任何异常 fail-closed 403 JSON，绝不逃出 handler。
+      auth: 'required',
+      handler: async (req, res, peer) => {
+        const rejection = resolveRequestRejection(ctx, req, peer)
+        if (rejection !== undefined) {
+          sendJson(res, rejection.status, { error: rejection.error })
+          return
+        }
         try {
-          // 与其它 host 路由一致的信任栅栏：connection 服务的 Host/Origin 检查
-          // 加浏览器认证。缺了它，下面每个路由都能被任意网页跨站调用
-          // （增删定时事项、立即执行等于代用户提交任意提示词）。
-          const rejection = ctx.connection.requestRejection(req)
-          if (rejection !== undefined) {
-            res.writeHead(rejection)
-            res.end()
-            return
-          }
           const url = new URL(req.url || '/', 'http://dsh.local')
           const apiPath = url.pathname.replace(/\/+$/, '')
           if (req.method === 'GET' && apiPath.endsWith('/dsh-tasks/api/next')) {

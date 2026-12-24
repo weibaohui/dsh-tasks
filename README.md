@@ -73,6 +73,7 @@ dsh plugin --profile web add @weibaohui/dsh-tasks -w
 
 | 插件版本 | 适配 dsh 版本 | 备注 |
 |---------|--------------|------|
+| 0.5.12 | 0.2.2-rc.5 / 0.2.3-alpha.4 / 0.3.0-rc.4 / 0.3.0-rc.5 | 修复 issue #10：DSH 新版已移除 `ctx.connection.requestRejection`，旧代码调用它导致 `/dsh-tasks/api*` 全部 400。改为 `webServer.register({ auth: 'required' })`，由宿主在 handler 前完成 Host/Origin + 凭据准入并传入 Peer；Peer 存在即信任（不在 handler 内重复裁定），Peer 缺失返回 403 JSON fail-closed。旧宿主（如 0.2.2-rc.5）保留 `requestRejection` 回退，拒绝状态（401/403/503）改为可读 JSON 体；`connection` 缺失或无此 API 时放行，异常一律 fail-closed 403 JSON。实测（2026-12-24，隔离 `DSH_HOME` 启动真实 `dsh web`）：0.2.2-rc.5、0.2.3-alpha.4、0.3.0-rc.4（npm latest）、0.3.0-rc.5（npm next）下 `/dsh-tasks/api`、`/notify`、`/models`、`/workspaces`、`/next` 均返回 200 JSON，创建 201、更新 200；未认证/跨站请求均被 401/403 拒绝（0.2.2-rc.5 由插件返回 JSON 体，新宿主由 webServer 在进入 handler 前拒绝）；离线测试 75 项 |
 | 0.5.11 | 0.2.1-rc.2 | 修复 issue #9：通知出口不再静默——(1) **通用服务发现**：设置页探测宿主声明的全部服务（cordis `ctx.reflect.props`，已用宿主自带 cordis 实证跨插件可见），任何暴露 `{ send, listBots, listTargets }` 契约的插件自动可选，硬编码 `dshIm` 单点降级为兜底；(2) **失败要响**：启用通知但零渠道时告警一次（保存配置重置），每次执行的历史记录标注投递结果（`runs[].notify`，成功「已推送」/失败「推送失败（原因）」）——任务成功但推送失败不再与纯成功同貌；(3) runSchema 新增可选 `notify` 字段（旧记录照常校验，domain version 保持 1）。注：dsh-wechat-plugin 的 `wechatChannel` 服务不含该契约（0.47.0 tarball 实证，它是通道运行时而非投递服务），其微信出口仍是会话内 `notify_wechat` 工具；离线测试 69 项 |
 | 0.5.5 | 0.1.7-rc.2 | 已在 @deepseek-ai/dsh@0.1.7-rc.2 下验证运行 |
 
